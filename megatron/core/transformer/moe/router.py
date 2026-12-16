@@ -618,6 +618,11 @@ class TopKRouter(Router):
 
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+        if getattr(self, "_frozen_vep_compact", False):
+            # Preserve top-k order for the frozen VEP partial-output reduction.
+            if self.training or torch.is_grad_enabled():
+                raise RuntimeError("Compact VEP routes require frozen evaluation.")
+            return torch.int64
         config = self.config
         # Megakernels adapt the boolean routing map independently of native dispatchers.
         if config.moe_megakernel_backend is not None:
@@ -653,10 +658,11 @@ class TopKRouter(Router):
 
         MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
         take per-route probs aligned with the dense indices; HybridEP keeps the full-width
-        [num_tokens, num_experts] probs. The layout follows from the config alone.
+        [num_tokens, num_experts] probs. Frozen VEP keeps ordered compact pairs.
         """
         return dense_output and (
-            self.config.moe_virtual_expert_load_balance
+            getattr(self, "_frozen_vep_compact", False)
+            or self.config.moe_virtual_expert_load_balance
             or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
         )
 

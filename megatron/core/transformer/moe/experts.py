@@ -902,6 +902,11 @@ class TEGroupedMLP(MegatronModule):
             avg_num_tokens=avg_num_tokens,
         )
 
+    @staticmethod
+    def _apply_post_probs(output: torch.Tensor, post_probs: torch.Tensor) -> torch.Tensor:
+        """Scale FC2 rows before the dispatcher combines the expert outputs."""
+        return (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
+
     def _fused_forward(
         self,
         permuted_local_hidden_states: torch.Tensor,
@@ -1046,7 +1051,7 @@ class TEGroupedMLP(MegatronModule):
                     **({"op_kwargs": op_kwargs} if op_kwargs else {}),
                 )
                 if post_probs is not None:
-                    output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
+                    output = self._apply_post_probs(output, post_probs)
         output = fused_group_mlp_manager.group_offload(
             output, forced_released_tensors=forced_released_tensors
         )
