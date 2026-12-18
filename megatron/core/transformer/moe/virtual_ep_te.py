@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Experimental frozen VEP4 permute and TE grouped expert path."""
+"""Experimental frozen VEP4/8 permute and TE grouped expert path."""
 
 import copy
 
@@ -26,10 +26,37 @@ def _permute_mxfp8(Input, Rows, Output, H: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
+def _round_bf16(value, SOFTWARE: tl.constexpr):
+    # The CPU Triton interpreter truncates FP32 -> BF16. Preserve GPU nearest-even
+    # semantics for finite values, including ties and carries across exponents.
+    if SOFTWARE:
+        bits = value.to(tl.uint32, bitcast=True)
+        high = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+        high = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, high)
+        return high.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    else:
+        return value.to(tl.bfloat16)
+
+
+@triton.jit
 def _weighted_reduce(
-    Experts, Inverse, Prob, Output, H: tl.constexpr, K: tl.constexpr, B: tl.constexpr
+    Experts,
+    Inverse,
+    Prob,
+    Output,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    B: tl.constexpr,
+    PART: tl.constexpr = 0,
+    PARTS: tl.constexpr = 1,
+    SEED_ROWS: tl.constexpr = 64,
+    SOFTWARE: tl.constexpr = False,
 ):
-    token = tl.program_id(0)
+    output_row = tl.program_id(0)
+    # Every seed has the same number of rows from every source. Slice
+    # each source separately to preserve equal AllToAll splits.
+    width: tl.constexpr = SEED_ROWS // PARTS
+    token = output_row // width * SEED_ROWS + PART * width + output_row % width
     col = tl.program_id(1) * B + tl.arange(0, B)
     acc = tl.full((B,), 0, tl.float32)
     for k in tl.static_range(K):
@@ -38,9 +65,9 @@ def _weighted_reduce(
         p = tl.load(Prob + slot, row >= 0, other=0.0)
         x = tl.load(Experts + slot * H + col, row >= 0, other=0)
         # Match the original BF16 rounding boundary before the FP32 local sum.
-        scaled = (x.to(tl.float32) * p).to(tl.bfloat16)
+        scaled = _round_bf16(x.to(tl.float32) * p, SOFTWARE)
         acc += scaled.to(tl.float32)
-    tl.store(Output + token * H + col, acc.to(tl.bfloat16))
+    tl.store(Output + output_row * H + col, _round_bf16(acc, SOFTWARE))
 
 
 class _DeferredScaleMLP(TEGroupedMLP):
@@ -65,10 +92,10 @@ def _scale_index(row, col, WIDTH: tl.constexpr):
 
 
 @triton.jit
-def _direct_permute(Input, Rows, Ends, Data, Scales, VALID: tl.constexpr):
+def _direct_permute(Input, Rows, Ends, Data, Scales, VALID: tl.constexpr, LOCAL: tl.constexpr = 64):
     row = tl.program_id(0)
     if VALID:
-        if row >= tl.load(Ends + 64):
+        if row >= tl.load(Ends + LOCAL):
             return
     source = tl.load(Rows + row)
     base = tl.maximum(source, 0) * 4224
@@ -81,10 +108,19 @@ def _direct_permute(Input, Rows, Ends, Data, Scales, VALID: tl.constexpr):
 
 
 @triton.jit
-def _valid_swiglu_mxfp8(FC1, Ends, Data, Scales, CLAMP: tl.constexpr, BLOCK: tl.constexpr):
+def _valid_swiglu_mxfp8(
+    FC1,
+    Ends,
+    Data,
+    Scales,
+    CLAMP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOCAL: tl.constexpr = 64,
+    SOFTWARE: tl.constexpr = False,
+):
     # No reads or writes beyond the sum of device-side aligned expert splits.
     row = tl.program_id(0)
-    if row >= tl.load(Ends + 64):
+    if row >= tl.load(Ends + LOCAL):
         return
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     gate = tl.load(FC1 + row * 4096 + col).to(tl.float32)
@@ -92,7 +128,7 @@ def _valid_swiglu_mxfp8(FC1, Ends, Data, Scales, CLAMP: tl.constexpr, BLOCK: tl.
     if CLAMP > 0:
         gate = tl.minimum(gate, CLAMP)
         up = tl.minimum(CLAMP, tl.maximum(-CLAMP, up))
-    intermediate = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
+    intermediate = _round_bf16(gate * tl.sigmoid(gate) * up, SOFTWARE).to(tl.float32)
     data, scales = _quantize_block(intermediate.reshape(1, BLOCK), 1, BLOCK)
     tl.store(Data + row * 2048 + col, data.reshape(BLOCK))
     sc = tl.program_id(1) * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
@@ -109,32 +145,44 @@ class _DirectInputs:
         self.valid_rows = valid_rows
         self.capacity = workspace.capacity
         self.w = workspace.index
-        device = self.w.input.device
         self.quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
         self.quantizer.optimize_for_gemm = True
         self.quantizer.internal = True
-        self.data = torch.empty((self.capacity, 4096), dtype=torch.uint8, device=device)
-        self.scales = torch.empty((self.capacity, 128), dtype=torch.uint8, device=device)
-        self.fc1_out = torch.zeros((self.capacity, 4096), dtype=torch.bfloat16, device=device)
-        self.fc1 = [workspace.experts.linear_fc1.get_parameter(f"weight{i}") for i in range(64)]
+        self.data = self.w.scratch("data", (self.capacity, 4096), torch.uint8, torch.empty)
+        self.scales = self.w.scratch("scales", (self.capacity, 128), torch.uint8, torch.empty)
+        self.fc1_out = self.w.scratch("fc1_out", (self.capacity, 4096), torch.bfloat16, torch.zeros)
+        self.fc1 = [
+            workspace.experts.linear_fc1.get_parameter(f"weight{i}")
+            for i in range(self.w.weights.local_experts)
+        ]
         if valid_rows:
             if (
                 self.w.weights.glu_interleave
                 or workspace.experts.config.activation_func_tanh_clamp_scale is not None
             ):
                 raise ValueError("Valid-row FC2 requires non-interleaved SwiGLU without tanh clamp")
-            self.fc2 = [workspace.experts.linear_fc2.get_parameter(f"weight{i}") for i in range(64)]
+            self.fc2 = [
+                workspace.experts.linear_fc2.get_parameter(f"weight{i}")
+                for i in range(self.w.weights.local_experts)
+            ]
             self.mid = self.w.mid[: self.capacity]
             self.mid_scales = self.w.mid_scales[: self.capacity]
             self.fc2_out = self.w.expert_output[: self.capacity]
         else:
-            self.units = torch.ones(self.capacity, device=device, dtype=torch.float32)
+            self.units = torch.ones(self.capacity, device=self.w.input.device, dtype=torch.float32)
         self.tail = None
 
     def permute(self):
         w = self.w
         _direct_permute[(self.capacity, 4)](
-            w.input, w.rows, w.offsets, self.data, self.scales, self.valid_rows, num_warps=4
+            w.input,
+            w.rows,
+            w.offsets,
+            self.data,
+            self.scales,
+            self.valid_rows,
+            w.weights.local_experts,
+            num_warps=4,
         )
 
     def gemm(self, weights, data, scales, out, splits, offsets):
@@ -147,7 +195,7 @@ class _DirectInputs:
         x = GroupedTensorStorage(
             shape=tuple(data.shape),
             dtype=torch.bfloat16,
-            num_tensors=64,
+            num_tensors=len(weights),
             quantizer=self.quantizer,
             data=data.flatten(),
             scale_inv=scales.flatten(),
@@ -158,7 +206,7 @@ class _DirectInputs:
         y = GroupedTensorStorage(
             shape=tuple(out.shape),
             dtype=out.dtype,
-            num_tensors=64,
+            num_tensors=len(weights),
             quantizer=None,
             data=out.flatten(),
             first_dims=splits,
@@ -182,6 +230,7 @@ class _DirectInputs:
             self.mid_scales,
             self.w.weights.clamp,
             1024,
+            self.w.weights.local_experts,
             num_warps=4,
         )
         self.gemm(self.fc2, self.mid, self.mid_scales, self.fc2_out, workspace.splits, offsets)
@@ -191,14 +240,28 @@ class _DirectInputs:
 class PermutedTEWorkspace:
     """Reuse the compact header, source MXFP8 exchange and inverse map."""
 
-    def __init__(self, owner, pg, capacity, fuse_scale, direct_mxfp8, valid_rows):
+    def __init__(self, owner, pg, capacity, fuse_scale, direct_mxfp8, valid_rows, alignment):
+        if alignment not in (64, 128, 256):
+            raise ValueError("Unsupported grouped GEMM alignment")
+        self.alignment = alignment
+        self.parts = owner.exchange.return_parts
+        if (alignment != 256 or self.parts != 1) and not (
+            valid_rows and direct_mxfp8 and fuse_scale
+        ):
+            raise ValueError("Experimental layouts require the direct bounded TE path")
         self.index = w = owner.workspace
-        if owner.size != 4 or w.weights.local_experts != 64 or w.carry_pipeline:
-            raise ValueError("Expected the one-chunk VEP4 layout")
+        if (
+            owner.size not in (4, 8)
+            or w.weights.local_experts * owner.size != 256
+            or w.carry_pipeline
+        ):
+            raise ValueError("Expected the one-chunk VEP4 or VEP8 layout")
         if not 0 < capacity <= w.capacity or capacity % 256:
             raise ValueError("TE row budget must be 256-aligned and fit the index buffer")
         self.capacity = capacity
-        w.block_m = 256
+        # The direct E8M0 swizzle addresses complete 128-row tiles.
+        # M=64 uses explicit physical offsets, never a 64-row scale base.
+        w.block_m = max(alignment, 128)
         w.capacity = capacity
         self.packed = (
             None
@@ -214,7 +277,9 @@ class PermutedTEWorkspace:
         cls = _DeferredScaleMLP if fuse_scale else TEGroupedMLP
         specs = GroupedMLPSubmodules(type(native.linear_fc1), type(native.linear_fc2))
         with get_fp8_context(config, is_init=True):
-            self.experts = cls(64, config, specs, pg_collection=pg).cuda().eval()
+            self.experts = (
+                cls(w.weights.local_experts, config, specs, pg_collection=pg).cuda().eval()
+            )
         for projection, weights in [
             (self.experts.linear_fc1, w.weights.fc1),
             (self.experts.linear_fc2, w.weights.fc2),
@@ -232,7 +297,9 @@ class PermutedTEWorkspace:
                     setattr(dst, name, data)
                 dst._columnwise_data = None
                 dst._columnwise_scale_inv = None
-                dst.main_grad = torch.zeros(dst.shape, device=dst.device, dtype=torch.float32)
+                # Direct frozen FC1/FC2 only pass weights to the forward GEMMs.
+                if not valid_rows:
+                    dst.main_grad = torch.zeros(dst.shape, device=dst.device, dtype=torch.float32)
                 dst.grad_added_to_main_grad = False
                 dst.overwrite_main_grad = False
 
@@ -247,7 +314,10 @@ class PermutedTEWorkspace:
         w.rows[: self.capacity].fill_(-1)
         w.probs[: self.capacity].zero_()
         w.prepare_indices()
-        self.splits = (w.offsets[1:] - w.offsets[:-1]).long()
+        if self.alignment == 64:
+            self.splits = (((w.counts + 63) // 64) * 64).long()
+        else:
+            self.splits = (w.offsets[1:] - w.offsets[:-1]).long()
 
     def permute(self):
         if self.direct is not None:
@@ -278,16 +348,32 @@ class PermutedTEWorkspace:
             w = self.index
             if not w.expert_output.is_contiguous():
                 raise RuntimeError("Expected packed TE output")
-            _weighted_reduce[(w.geometry.group_tokens, 4)](
-                w.expert_output, w.inverse, w.probs, w.partial, 4096, 6, 1024, num_warps=4
-            )
-            return w.partial
+            return self.reduce_part(0)
         return self.index.reduce()
+
+    def reduce_part(self, part):
+        w = self.index
+        n = w.geometry.group_tokens // self.parts
+        out = w.partial.narrow(0, part * n, n)
+        _weighted_reduce[(n, 4)](
+            w.expert_output,
+            w.inverse,
+            w.probs,
+            out,
+            4096,
+            6,
+            1024,
+            part,
+            self.parts,
+            w.geometry.tokens_per_split,
+            num_warps=4,
+        )
+        return out
 
     def validate_compiled(self):
         if not self.experts._use_grouped_tensor or not self.experts._with_fused_impl:
             raise RuntimeError("Expected native TE grouped-tensor op fuser")
-        if self.splits.sum().item() > self.capacity or self.index.error.item():
+        if self.index.offsets[-1].item() > self.capacity or self.index.error.item():
             raise RuntimeError("TE row budget exceeded")
         for linear, weights in [
             (self.experts.linear_fc1, self.index.weights.fc1),
@@ -303,7 +389,8 @@ class PermutedTEWorkspace:
         self.validate_compiled()
         counts = self.index.counts.cpu().tolist()
         splits = self.splits.cpu().tolist()
-        if splits != [((n + 255) // 256) * 256 for n in counts]:
+        a = self.alignment
+        if splits != [((n + a - 1) // a) * a for n in counts]:
             raise RuntimeError("TE splits differ from the dispatched counts")
         return dict(
             te_grouped=True,
@@ -313,16 +400,32 @@ class PermutedTEWorkspace:
             aligned_weights=True,
             real_rows=sum(counts),
             aligned_rows=sum(splits),
+            storage_rows=int(self.index.offsets[-1].item()),
+            alignment=a,
+            return_parts=self.parts,
             row_capacity=self.capacity,
             real_counts=counts,
         )
 
 
 def install_te(
-    owner, pg, capacity=40960, *, fuse_scale=False, direct_mxfp8=False, valid_rows=False
+    owner,
+    pg,
+    capacity=40960,
+    *,
+    fuse_scale=False,
+    direct_mxfp8=False,
+    valid_rows=False,
+    alignment=256,
 ):
     """Replace the expert graph before warmup. Caller must update its graph registry."""
     if owner.compute.graph is not None or owner.state != 'idle' or torch.is_grad_enabled():
         raise RuntimeError("Install only once before frozen graph capture")
-    owner.workspace = PermutedTEWorkspace(owner, pg, capacity, fuse_scale, direct_mxfp8, valid_rows)
+    owner.workspace = PermutedTEWorkspace(
+        owner, pg, capacity, fuse_scale, direct_mxfp8, valid_rows, alignment
+    )
+    owner.extra_returns = [
+        FrozenGraphSegment(lambda i=i: owner.workspace.reduce_part(i))
+        for i in range(1, owner.exchange.return_parts)
+    ]
     owner.compute = FrozenGraphSegment(owner.workspace.execute)

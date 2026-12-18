@@ -33,6 +33,7 @@ class VirtualEpGroupExchange:
         topk=6,
         experts=256,
         header_backend='seed',
+        return_parts=1,
     ):
         if not dist.is_initialized() or ep_group is None:
             raise ValueError("Group activation exchange requires an explicit initialized EP group.")
@@ -52,6 +53,11 @@ class VirtualEpGroupExchange:
         self.geometry = VirtualEpGroupGeometry(
             self.ranks, virtual_ep_size, source_tokens // chunks, experts, topk
         )
+        if return_parts not in (1, 2, 4) or self.geometry.tokens_per_split % return_parts:
+            raise ValueError("Return slicing must preserve equal per-source seed splits")
+        if return_parts > 1 and chunks != 1:
+            raise ValueError("Split returns need a single activation chunk")
+        self.return_parts = return_parts
         self.source_tokens, self.hidden_size = source_tokens, hidden_size
         self.chunks, self.activation_dtype = chunks, activation_dtype
         self.device = torch.device("cuda", torch.cuda.current_device())
@@ -87,11 +93,13 @@ class VirtualEpGroupExchange:
         self.activation_stream = torch.cuda.Stream()
         self.header_stream = torch.cuda.Stream(priority=-1)
         self.return_stream = torch.cuda.Stream()
+        self.rs_stream = torch.cuda.Stream() if return_parts > 1 else self.return_stream
+        self.rs_ready = [torch.cuda.Event() for _ in range(chunks * return_parts)]
         self.input_ready, self.router_ready, self.done = [torch.cuda.Event() for _ in range(3)]
         self.payload_ready = [torch.cuda.Event() for _ in range(chunks)]
         self.header_ready = [torch.cuda.Event() for _ in range(chunks)]
-        self.compute_ready = [torch.cuda.Event() for _ in range(chunks)]
-        self.output_ready = [torch.cuda.Event() for _ in range(chunks)]
+        self.compute_ready = [torch.cuda.Event() for _ in range(chunks * return_parts)]
+        self.output_ready = [torch.cuda.Event() for _ in range(chunks * return_parts)]
         self.buffers = []
         c, n, h, k = (
             self.geometry.source_chunk_tokens,
@@ -213,6 +221,8 @@ class VirtualEpGroupExchange:
             or torch.is_grad_enabled()
         ):
             raise RuntimeError("Capture once after a completed eager exchange.")
+        if self.return_parts != 1 and not header_only:
+            raise ValueError("Split returns require per-slice events outside the return graph")
         if self.header_backend not in ("seed", "direct") or self.chunks != 1:
             raise ValueError("Communication capture requires a single seed or direct exchange.")
         if (
@@ -286,13 +296,19 @@ class VirtualEpGroupExchange:
             )
 
     def _return_ops(self, index, buffers, partial=None):
-        c, h = self.geometry.source_chunk_tokens, self.hidden_size
+        self.reduce_output(buffers["reduced"], partial)
+        self.return_output(index, buffers["returned"], buffers["reduced"])
+
+    def reduce_output(self, reduced, partial):
         with torch.profiler.record_function("vep_group_reduce_scatter"):
-            dist.reduce_scatter_tensor(buffers["reduced"], partial, group=self.execution["return"])
+            dist.reduce_scatter_tensor(reduced, partial, group=self.execution["return"])
+
+    def return_output(self, index, returned, reduced):
+        c, h = self.geometry.source_chunk_tokens // self.return_parts, self.hidden_size
         with torch.profiler.record_function("vep_return_seed_alltoall"):
-            dist.all_to_all_single(buffers["returned"], buffers["reduced"], group=self.return_world)
+            dist.all_to_all_single(returned, reduced, group=self.return_world)
         kernels.unpack_seed_bf16[(triton.cdiv(c * h, 1024),)](
-            buffers["returned"],
+            returned,
             self.output[index * c : (index + 1) * c],
             c,
             h,
@@ -315,7 +331,7 @@ class VirtualEpGroupExchange:
                 "Group exchange input must be the expected contiguous BF16 activation."
             )
         self.active, self.metadata_started = True, False
-        self.return_submitted = [False] * self.chunks
+        self.return_submitted = [False] * (self.chunks * self.return_parts)
         self.invocations += 1
         self.input_shape = hidden.shape
         hidden.record_stream(self.activation_stream)
@@ -538,10 +554,14 @@ class VirtualEpGroupExchange:
         torch.cuda.current_stream(self.device).wait_event(self.payload_ready[index])
 
     def submit_output(self, index, partial):
-        if not self.active or self.return_submitted[index]:
+        if (
+            not self.active
+            or not 0 <= index < len(self.return_submitted)
+            or self.return_submitted[index]
+        ):
             raise RuntimeError("Each current group chunk must be returned exactly once.")
         if (
-            partial.shape != (self.geometry.group_tokens, self.hidden_size)
+            partial.shape != (self.geometry.group_tokens // self.return_parts, self.hidden_size)
             or partial.dtype != torch.bfloat16
             or partial.device != self.device
             or not partial.is_contiguous()
@@ -549,6 +569,21 @@ class VirtualEpGroupExchange:
             raise ValueError("Expected complete token-ordered BF16 local partials.")
         self.return_submitted[index] = True
         self.compute_ready[index].record()
+        if self.return_parts > 1:
+            n = self.geometry.source_chunk_tokens // self.return_parts
+            buffers = self.buffers[0]
+            reduced = buffers["reduced"].narrow(0, index * n, n)
+            returned = buffers["returned"].narrow(0, index * n, n)
+            partial.record_stream(self.rs_stream)
+            with torch.cuda.stream(self.rs_stream):
+                self.rs_stream.wait_event(self.compute_ready[index])
+                self.reduce_output(reduced, partial)
+                self.rs_ready[index].record()
+            with torch.cuda.stream(self.return_stream):
+                self.return_stream.wait_event(self.rs_ready[index])
+                self.return_output(index, returned, reduced)
+                self.output_ready[index].record()
+            return
         buffers = self.buffers[index]
         partial.record_stream(self.return_stream)
         with torch.cuda.stream(self.return_stream):
@@ -580,7 +615,12 @@ class VirtualEpGroupExchange:
             raise RuntimeError("Group buffer consumers are still outstanding.")
         if self.closed:
             return
-        for stream in [self.activation_stream, self.header_stream, self.return_stream]:
+        for stream in [
+            self.activation_stream,
+            self.header_stream,
+            self.rs_stream,
+            self.return_stream,
+        ]:
             stream.synchronize()
         if self.header_backend == "direct" and self.used:
             self.done.synchronize()

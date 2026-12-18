@@ -1,8 +1,46 @@
 # Virtual EP training design for DSv4 Flash
 
-Status: proposal for dev 44774e549. The verified implementation in this tree is a frozen
-single-block forward. None of the backward, optimizer or throughput claims below are
-measurements. Keep the frozen path as a regression oracle.
+Status: a two-block fixed-parameter backward replay is available in tools/virtual_ep.
+The remainder describes the target training system. The frozen forward remains a
+separate regression oracle. Optimizer integration and convergence are unverified.
+
+## Implemented scheduling experiment
+
+Use a dedicated EP64 stage with two successive blocks, 4096 valid tokens per rank,
+top-6, a 49152-row guard for VEP8 (65536 for VEP16) and 256-row TE alignment. Execution groups have
+8 or 16 contiguous ranks. A weight team contains ranks with the same position in
+every execution group. The team-rank-major physical slot for logical expert e is
+`4 * (e // (4 * V)) + e % 4`. Dispatch permutes the token dimension before
+AllToAll and intra-group AllGather. The adjoint sums the six local edge gradients,
+then uses ReduceScatter and inverse AllToAll. Probability gradients keep their
+edge dimension until they reach the original router. Masked input is unsupported.
+
+Each block owns registered packed rowwise and columnwise MXFP8 sources built
+independently from the same checkpoint value. A shared arena stores one direction
+at a time. The forward consumes rowwise bytes. The first reverse block fetches
+columnwise bytes at backward entry. The next block waits at its first expert
+consumer after dY dispatch. This assumes saved activations and no recomputation.
+Use TE's per-projection FP32 overwrite destinations in one shared scratch region.
+ReduceScatter sums each owner's four experts into temporary buffers and adds them
+to the original home main_grad exactly once per projection. The final completion
+event follows both additions. Wait for it before reading home gradients or reusing
+scratch. All ranks issue both projections, even for zero local counts.
+
+| Mode | FC2 start | FC1 and prefetch policy |
+|---|---|---|
+| s0 | after FC1 backward | wait for both reductions before dX, gather on demand |
+| s1 | TE FC2 Wgrad callback | wait after FC1 reduction, gather on demand |
+| s2 | TE FC2 Wgrad callback | asynchronous FC1, gather on demand after publication |
+| s3 | TE FC2 Wgrad callback | asynchronous FC1, queue next reverse gather after publication |
+
+In s3 a single reduction stream orders FC2 before FC1. The copy stream waits for
+both the previous arena reader and gradient publication. This also orders the next
+writer of scratch through the consumer's readiness event. Only the final block
+needs a drain. An event wait at the first consumer measures residual waiting,
+not bandwidth interference. Use s0 with identical placement and dY as the
+scheduling oracle. Cross-backend comparisons also change reduction order,
+the grouping of low-precision operands and potentially the second block's routes.
+Do not use exact scheduling parity as a convergence claim.
 
 ## 1. Ownership and invariants
 
@@ -257,3 +295,189 @@ then use traces to attribute exposed waits. Compare native, VEP16 and VEP8 under
 equal global tokens and matched precision on all four skew cohorts. Separate
 training-step throughput from frozen layer replay. Do not infer convergence
 from identical initial routes or single-step agreement.
+
+### Implemented frozen subset
+
+FrozenVepPool implements one stage-owned serial receive and scratch slot.
+It fences reuse after forward reads and is never a backward weight cache.
+Training must additionally preserve per-invocation plans and versioned
+weights, reacquire the corresponding weights for dgrad and keep replica
+gradients alive through reduction. The omission of direct forward-only
+gradient buffers does not apply to training. See README.md for the replay
+contract and the storage that stays private.
+
+### Optional fast arm
+
+Use the same canonical mapping with a stable, padded-row-to-edge lookup. There
+is no contended scatter to a single sentinel for invalid edges. A dedicated
+activation stream can start the known VEP data movement ahead of the router.
+The compute stream joins it before header exchange. Reuse a BF16 staging tensor
+only for temporaries whose consumers are ordered on this stream. The narrower
+VEP8 workspace has a 43008-row guard. A cohort beyond this limit must use a
+larger validated budget. No tokens may be dropped. For a single microbatch
+with zero initial home gradients, reduce directly into contiguous home slices
+to save a publication pass. This overwrite mode cannot accumulate gradients.
+
+### Restoring frozen forward scheduling in the fast replay
+
+Keep the 256-row training alignment, deterministic TE operation fuser, home
+mapping, CE staging, replica reduction order and checkpoint unchanged. The
+following changes are cumulative and selectable per run.
+
+1. Weighted return. The deterministic fuser uses unit activation scales. Its
+   FC2 output is retained unscaled for backward. In forward, look up only valid
+   rows through the inverse map, multiply in FP32, round each contribution to
+   BF16, sum in fixed top-k order in FP32, then round to BF16. Reuse the
+   exchange workspace once expansion has consumed the gathered activations.
+   The adjoint gathers upstream gradients, multiplies each by its probability
+   and computes the FP32 dot with its unscaled FC2 row. No division is needed
+   for zero probabilities. Invalid edges contribute zero to both derivatives.
+   The dot uses a different reduction tree from eager PyTorch.
+2. Independent header exchange. Start a packed activation AllToAll and
+   execution-group AllGather before routing. Separate communicators and a
+   high-priority stream carry probabilities and logical IDs after the router.
+   Schedule shared experts on the compute stream. Wait for headers before
+   ordering and for activations before expansion. Save per-call maps and
+   probabilities for backward. Do not retain views of overwritten staging
+   buffers. The dispatch marker now includes shared expert compute. Compare
+   router-to-GEMM as a whole across these variants.
+3. Optional MXFP8 transport. Use the frozen packer and indexed dequantizing
+   permute. A row occupies 4224 bytes including scales, versus 8192 in BF16.
+   The TE training fuser still builds its operand layouts. Backward uses a
+   straight-through approximation and Wgrad sees reconstructed inputs.
+   Treat this as a separate numerical experiment.
+
+Training uses deterministic attention and retains forward inputs for backward.
+Measure the gap to frozen replay by phase, keeping these costs explicit.
+Native direct training MXFP8 layouts, valid-row SwiGLU and reduced alignment
+require independent forward and gradient validation before enabling them.
+
+The default optimized VJP writes valid FP32 row products and sums the last
+dimension with PyTorch to match the reference gradient reduction. The temporary
+is 672 MiB at 43008 rows by 4096 elements and is needed only for backward.
+The optional fused Triton dot avoids this temporary. Its different reduction
+tree can perturb upstream MXFP8 training gradients even with identical outputs.
+Keep the fused dot opt-in. Never infer gradient equality from route equality.
+
+### Recorded parity check
+
+Lyris job 4224161 used 64 GB200 GPUs with VEP8 and four layer-21 cohorts.
+The matched BF16 overlap arm reduced average forward time from 16.999 to
+16.128 ms per block and instrumented forward plus VJP wall time from 34.085
+to 31.581 ms. Routes, outputs, dX and all home expert gradient hashes matched.
+Router gradient samples matched. Matched MXFP8 transport reached 16.065 ms
+forward but expert gradients differed (maximum sampled relative L2 7.72e-7).
+These numbers describe a two-instance replay without an optimizer step.
+
+### Direct grouped expert replay
+
+This is an explicit single-microbatch DSv4 MXFP8 path. It uses the same
+BF16 exchange, ownership and rowwise/columnwise weight slot protocol as
+the matched overlap run. Never use this custom VJP with a general optimizer
+or DDP. It writes to isolated, overwrite-only replica gradient buffers.
+The direct projections use TE grouped tensor storage with device-resident
+prefix offsets. They use TN for forward, NN for dgrad and NT for wgrad.
+FC2 publishes its Wgrad as soon as NT completes. FC1 then differentiates
+the gate and projection before the normal dispatch adjoint publishes FC1.
+Keep the original probability reduction for bitwise tests.
+
+The native gate variant saves both grouped operands. The fused gate variant
+computes swizzled E4M3 rows only inside the aligned prefix. It preserves
+the preactivation to reconstruct the columnwise Wgrad input with the TE
+gate. Clear rows after the aligned prefix before any full-capacity activation
+or gate derivative. Row maps mask all invalid return and input-gradient
+reads. The 128-row trials apply only to the explicit grouped GEMM path.
+Keep the 256-row operation-fuser contract unchanged.
+
+The alternative dispatch builds per-expert tile histograms and exclusive
+prefixes. Within each tile the inclusive scan fixes edge order so that
+columnwise quantization sees the same token neighbors as stable sorting.
+The scatter emits row, inverse and probability maps together. Overflow
+is a device error. BF16 expansion can also emit rowwise MXFP8 data with
+swizzled scales in one pass. Keep the original BF16 rows for columnwise
+quantization. The extra stream waits for each producer and rejoins before
+returning to the caller. The late schedule runs both column conversions
+after FC2 during weighted reduction and return traffic.
+
+### Persistent buffers and reverse scheduling
+
+Allocate per-block BF16 input, FC1 preactivation and unscaled FC2 result
+outside the captured step. Share rowwise E4M3 and swizzled scale scratch
+between projections and blocks. The producer and both GEMMs are ordered
+on the compute stream. Reuse the send and seed buffers after both input
+collectives have completed. Unpack each block into its own output buffer.
+
+With reverse preparation, issue columnwise quantization on an independent
+stream from the return adjoint. It reads the original BF16 activations and
+preactivation. Join it before the first grouped Wgrad. This shortens forward
+but may contend with dY exchange and columnwise weight fetch. With deferred
+tail clearing, only the valid-row SwiGLU and indexed reductions run before
+backward. Clear unused FC1 rows before invoking the full-capacity TE gate.
+This requires device-resident aligned splits and masked invalid edge loads.
+No global determinism setting is changed.
+
+### Validation of the direct forward
+
+On Lyris jobs 4224360 and 4224486, trim reduced mean router-end to block-end
+time from 3.302 to 2.343 ms. Frozen job 4212109 measured 2.296 ms.
+The matched first block alone measured 2.329 ms. Across four inputs and 64
+ranks each, all first-block padded row counts matched the frozen replay.
+The second block uses a local rotation of FC2. Full route, output, input
+gradient and expert gradient hashes matched the training overlap reference
+in all four cohorts. Sampled router gradient relative L2 was zero.
+Peak allocated memory increased from 13.60 to 15.65 GiB. Forward plus
+VJP wall time decreased from 31.534 to 30.703 ms per block. Pool and trim
+were within 0.006 ms of each other in wall time. Treat small differences
+as provisional pending repeated same-allocation comparisons.
+
+### Gradient exchange comparison in the two-block replay
+
+The owner-major FC1 and FC2 destinations stay FP32. Keep the two Wgrad
+destinations distinct, since FC2 communication can run during FC1 compute.
+Both projections and both layers serialize on the stage RS stream and share a
+receive allocation sized for FC1. The final completion event follows the local
+sum. The next reverse fetch waits for this event in fasts3, ordering reuse of
+both the send and receive windows. Close registered communicators after draining
+GPU work and before releasing their tensors.
+
+| Backend | Team operation | Local work | Additional persistent bytes at VEP8 |
+|---|---|---|---:|
+| rs | NCCL ReduceScatter | none | 0 |
+| nvls | ReduceScatter with NVLS requested during team initialization | none | 0 |
+| egtp | Megatron AllToAll helper | FP32 sum and copy | 2 GiB |
+| ce | Registered zero-CTA AllToAll request | FP32 sum to owner | 2 GiB |
+| ce-bounded | Same exchange | FP32 persistent Triton reduction | 2 GiB |
+| ce-bf16 | Registered BF16 AllToAll request | convert FP32 input and sum into FP32 | 2 GiB |
+
+The first two CE arms register a single contiguous 3 GiB FC1/FC2 Wgrad
+allocation in place of the original scratch. BF16 keeps the Wgrad scratch
+and adds two 1 GiB wire buffers. Count actual allocator peaks separately.
+The bounded launch limits CTA count without assigning SM affinity. NVLS
+and CE requests need profiler confirmation. Inspect the FP32 reduction
+kernels separately from BF16 activation reductions and route collectives.
+A BF16 wire experiment changes numerics and needs independent training
+validation. The owner SUM does not apply any averaging.
+
+For force balance, reuse two rank-local RandomSTE draws on every iteration
+and neutralize the expert bias. Keep the router straight-through derivative.
+Use a new reference directory for each routing regime. Compare route, dY,
+output and dX hashes, active-expert norms, and sampled dW and router errors.
+Require exact eager and graph replay agreement within each variant.
+
+In the Force Balance comparison on Lyris job 4238692, start the NVLS
+process with NCCL_NVLS_ENABLE=2 to allow discovery before team creation.
+All other runs inherited NCCL_NVLS_ENABLE=0. The weight team requests
+NVLS during eager initialization. Verify actual selection using NCCL_DEBUG
+and the TUNING subsystem. The diagnostic run showed NVLS SIMPLE at
+134217728 and 268435456 output bytes, despite a generic RING_LL kernel
+name. Treat the process-wide discovery difference as part of the G1 recipe.
+
+Default RS measured 30.394 ms/block. Native local FP32 sum with registered
+CE AllToAll measured 29.312 and 29.369 ms in independent launches with
+2 GiB additional persistent memory. Keep RS as the general default until
+validation extends beyond fixed-weight force-balanced replay. The 16-CTA
+setting is a stress case. Use 256 for a faster bounded comparison.
+
+The CPU Triton interpreter truncates FP32 to BF16. The direct SwiGLU test
+selects the same software nearest-even helper as the weighted reduction
+before MXFP8 quantization. CUDA uses the native conversion by default.

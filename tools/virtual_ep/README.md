@@ -164,3 +164,182 @@ or change the router, placement or receive capacity. Run
 SM100 for permutation, scale layout, sentinel and clamped activation checks.
 Use a paired replay with the same inputs and compare output hashes to the
 reference above, in addition to checking the native numerical tolerances.
+
+### VEP4 CE replay experiments
+
+Start from the frozen TE path with `--size 4 --launch post --te --fuse-scale
+--direct-mxfp8 --valid-rows`. Keep the layout, top-k, token rotation, row
+capacity and reference checks fixed. Defaults retain the original schedule.
+
+* `--vep-expert-alignment 256|128|64` rounds each expert's logical GEMM
+  rows. For 64, retain 128-row storage boundaries for MXFP8 scales and
+  pass explicit offsets to both GEMMs. Compare real, aligned and storage
+  rows separately. A smaller split need not imply a faster kernel.
+* `--vep-source pack|static|arena|resident` selects the home weight source.
+  Pack copies the 99 MiB home payload on each invocation. Static packs once.
+  Arena additionally binds the live TE rowwise tensors to the registered
+  source until close, retaining the original tensors for restoration.
+  Both still gather on every invocation. Resident gathers only on first
+  use and estimates the cost of removing repeated transfers. This control
+  holds a single layer in memory. None of these paths tracks weight updates.
+* `--vep-return-parts 1|2|4` leaves both GEMMs intact. Slice the token rows
+  within every source and seed, then overlap weighted reduction, group
+  ReduceScatter and the global return AllToAll on separate streams. Wait for
+  all slices before consuming the result. Split returns require one input
+  chunk and do not support capture of the entire return collective graph.
+
+Run `tests/unit_tests/transformer/moe/test_virtual_ep_pipeline.py` with CUDA
+or TRITON_INTERPRET=1. Check native L2 and cosine, per-rank hashes, capacity
+and replay counts on all four fixtures. Compare Force Balance separately.
+Use separate `--events` runs for stream intervals. Timings across streams
+can overlap and must not be summed to estimate layer time.
+
+The CE communicator IDs are exchanged once during initialization on the
+existing EP group. Each of the first VEP ranks contributes the ID for its
+own position. All ranks must enter setup in the same order. This avoids
+recreating a temporary local-synchronization process group when replaying
+multiple configurations, and adds no collective to the measured forward.
+
+### Serial cross-layer reuse (frozen forward only)
+
+Create one explicit pool per stage, EP group, device, stream and fixed layout.
+Each owner retains its own home weights, CE source registration, communication
+state, route buffers, output and CUDA graphs. All owners must enter setup,
+forward and collective close in the same order across EP ranks.
+
+```python
+from megatron.core.transformer.moe.virtual_ep_allgather_transport import FrozenVepPool
+
+pool = FrozenVepPool()
+with torch.no_grad():
+    for block in blocks:
+        block.install(pg, size, "post", True, te=True, fuse_scale=True,
+                      direct_mxfp8=True, valid_rows=True, alignment=128,
+                      source_mode="arena", return_parts=1, pool=pool)
+    # Run the warmed blocks serially on the setup stream.
+    for block in reversed(blocks):
+        block.vep.close()
+```
+
+The pool shares the registered CE receive tensor and six large working
+tensors (permuted FC1 input and scales, FC1 output, FC2 input and scales,
+FC2 output). The weight stream waits on the preceding layer's last compute
+read. The next layer cannot acquire a busy slot. Call close only after all
+forwards complete. Keep graph objects alive through their last replay and
+drop owners and graph references after close to free aliased storage.
+Use independent pools for concurrent forwards. Resident mode is incompatible
+with sharing. Arena sources remain layer-local and the original bindings
+are kept for restoration. Overlap across layers beyond the single slot,
+outer graph capture, backward and optimizer updates are unsupported.
+
+The bounded TE replay allocates its index storage for 40960 rows from the
+start. Exceeding this budget remains an error. The direct valid-row frozen
+path uses forward-only grouped GEMM calls without provisioning replica
+main_grad. Native parameter and other TE paths retain their original gradient
+requirements. VEP8 uses 32 local experts and VEP4 uses 64. The terminal
+offset and both grouped tensor descriptors use the actual expert count.
+
+## Two-block VJP replay
+
+The opt-in training probe lives in `train_replay.py` and `vep_backward.py`. Run it as a script
+with the same 64-rank torchrun, vendor PYTHONPATH and trusted block-20 fixtures as the
+DSv4 frozen replay. Use a fresh output directory for each mode.
+
+```bash
+torchrun "${distributed_args[@]}" tools/virtual_ep/train_replay.py \
+    --fixtures "$FIXTURES" --output "$RUN/$MODE" --mode "$MODE" \
+    --reference-dir "$RUN/moon-samples"
+```
+
+Use `moon` first to create reference samples, then `s0` and `s3`. Omit the reference
+argument to run without cross-backend sampling. Keep the audit directory unique to a
+fixture, recipe and seed. A shared directory also works when rank-to-host mapping changes.
+Rank files contain per-trial two-block wall time divided by two in ms. Compute the max
+across all 64 ranks for each trial before taking the median. Eager phase markers are
+relative to the start of the pair in ms. A graph prefix requests full-pair capture
+and exact replay checks. Use the v16 suffix for 16-way execution groups.
+
+This is a fixed-weight, single-microbatch benchmark with native attention, mHC,
+logical routing and TE expert differentiation. The two instances use different
+FC2 weights to exercise slot lifetime. The second is a local cyclic permutation
+of the first, not an independently restored next checkpoint layer. dY is seeded
+per rank and cohort. No optimizer, distributed gradient hooks, parameter update,
+recomputation or pipeline interleaving is supported. It must run on isolated modules.
+See TRAINING_DESIGN.md for the reduction order and test boundaries.
+
+For the single-microbatch fast arm use `fasts3` or `graphfasts3`. This changes
+activation scheduling, workspace size and home publication together. The normal
+arm supports additive publication. The fast arm requires zero initial gradients
+and never accumulates multiple microbatches. Both require fixed parameters.
+
+Use `--graph-events` with a graph mode to profile phase boundaries with external
+CUDA events. This adds graph nodes. Compare uninstrumented wall time separately.
+In the fast arm a Triton kernel writes the two maps from stable sorted slots
+in one pass. Padded entries remain invalid. Tests can run with the Triton
+interpreter for layout, placement and adjoint checks.
+
+### Forward parity with frozen VEP
+
+Use `train_replay.py --mode graphfasts3 --forward-path reference` with
+`--reference-dir <new-shared-directory> --write-reference` on a single
+64-rank cohort sweep. Then reuse that directory without the write flag for
+`weighted`, `overlap` and optionally `mxfp8`. Keep the checkpoint, routing
+inputs, dY seed and graph event settings identical. Reference samples include
+outputs, input gradients, home gradients and router gradients. Compare route
+and tensor hashes separately. A small strided sample error cannot guarantee
+equality of full tensors. Use unique reference directories for separate runs.
+
+The weighted path reuses the frozen combine kernel with a probability VJP.
+Overlap additionally separates header and BF16 activation collectives.
+MXFP8 is a lossy wire experiment. It dequantizes before training TE and
+uses a straight-through activation derivative. Do not use it as an exact
+training reference. The default forward path remains reference.
+
+Use `--mode graphfasts3 --forward-path overlap --match-prob-sum` for
+the BF16 parity candidate. The matched reduction is the default for optimized
+paths. Use `--no-match-prob-sum` only for the faster dot-product ablation.
+It changes the FP32 sum order and can change upstream BF16 gradients.
+
+### Direct expert forward experiments
+
+Use the same `--mode graphfasts3 --graph-events --match-prob-sum` settings
+for all comparisons. Write a fresh `--reference-dir` with `--forward-path
+overlap --write-reference` and read it without the write flag in the other runs.
+Choose the following paths with `--forward-path`. They keep the BF16 wire,
+fixed home mapping, stable top-k order and per-edge BF16 rounding.
+
+| Path | Change |
+| --- | --- |
+| direct | Explicit TE grouped projections, native gate and manual replica VJP |
+| fused | Direct with valid-row SwiGLU and rowwise FC2 quantization |
+| compact | Fused with 128-row splits |
+| stable | Fused with stable histogram dispatch |
+| inline | Stable with direct input packing and concurrent columnwise preparation |
+| inline128 | Inline with 128-row splits |
+| late | Inline128 with column preparation during the return exchange |
+| static | Late with persistent activation, row and projection buffers |
+| reverse | Static with column preparation during the reverse dY exchange |
+| pool | Reverse with return staging reuse and direct unpack |
+| trim | Pool with inactive FC1 tail initialization deferred until reverse |
+
+All paths are experimental two-block replays. Do not reuse persistent layer
+buffers across multiple outstanding invocations of a layer. Timings exclude
+the optimizer and do not measure full-model training. The frozen reference
+has no activation retention or Wgrad work.
+
+### Gradient backend ablation
+
+For the two-block replay use `--mode graphfasts3 --forward-path trim
+--match-prob-sum --graph-events --force-balance --grad-backend rs`.
+Write a fresh reference with `--reference-dir PATH --write-reference`.
+Keep that directory and omit the write flag for `nvls`, `egtp`, `ce`,
+`ce-bounded` and `ce-bf16`. Use `--grad-blocks 16` to set persistent
+reduction grid size for `ce-bounded`. Force balance selects fixture zero
+and replays two fixed random routing draws. The default sweep still uses
+four real routing cohorts. The BF16 wire changes gradient precision.
+See TRAINING_DESIGN.md for stream lifetimes and memory accounting.
+
+Pass `--profile-dir DIR` for a separate post-timing rank-zero replay.
+Run `perf-analyze report --torch-trace FILE.json.gz --format html --output FILE.html`.
+Count CE transfers in the GPU memcpy events, which the default communication
+score does not include. Keep timings from the unprofiled trials.

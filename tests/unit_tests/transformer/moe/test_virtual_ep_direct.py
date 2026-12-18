@@ -51,7 +51,7 @@ def test_valid_swiglu_mxfp8():
     ends[-1] = 128
     data = torch.full((256, 2048), 23, dtype=torch.uint8, device=device)
     scales = torch.full((256, 64), 23, dtype=torch.uint8, device=device)
-    _valid_swiglu_mxfp8[(256, 2)](x, ends, data, scales, 8.0, 1024)
+    _valid_swiglu_mxfp8[(256, 2)](x, ends, data, scales, 8.0, 1024, SOFTWARE=not x.is_cuda)
     assert (data[128:] == 23).all() and (scales[128:] == 23).all()
     scale = torch.exp2(_unpack_scales(scales)[:128].float() - 127)
     restored = data[:128].view(torch.float8_e4m3fn).float() * scale.repeat_interleave(32, dim=1)

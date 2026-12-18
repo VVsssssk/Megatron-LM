@@ -19,7 +19,9 @@ import torch.nn.functional as F
 
 from megatron.core.transformer.moe.frozen_virtual_ep import FrozenVirtualEP
 from megatron.core.transformer.moe.virtual_ep_graph import FrozenGraphSegment
-from megatron.core.transformer.moe.virtual_ep_hybrid_graph import FrozenHybridGraphSegment
+from megatron.core.transformer.moe.virtual_ep_hybrid_graph import (
+    FrozenHybridGraphSegment,
+)
 
 
 def canonical(probabilities, routes, width):
@@ -212,7 +214,9 @@ class Block:
         precision = self.precision = "mxfp8"
         self.vep = None
         self.segments = []
-        from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_dsv4_stack_spec
+        from megatron.core.models.hybrid.hybrid_layer_specs import (
+            hybrid_dsv4_stack_spec,
+        )
         from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
             HyperConnectionHybridLayer,
         )
@@ -305,6 +309,10 @@ class Block:
         fuse_scale=False,
         direct_mxfp8=False,
         valid_rows=False,
+        alignment=256,
+        source_mode="pack",
+        return_parts=1,
+        pool=None,
     ):
         from megatron.core.tensor_parallel.random import get_all_rng_states
 
@@ -326,6 +334,10 @@ class Block:
             launch=launch,
             aligned_weights=aligned,
             tune_indexed=tune_indexed,
+            source_mode=source_mode,
+            return_parts=return_parts,
+            pool=pool,
+            row_capacity=40960 if te else None,
         )
         if te:
             from megatron.core.transformer.moe.virtual_ep_te import install_te
@@ -336,9 +348,16 @@ class Block:
                 fuse_scale=fuse_scale,
                 direct_mxfp8=direct_mxfp8,
                 valid_rows=valid_rows,
+                alignment=alignment,
             )
         self.segments.extend(
-            [self.vep.router, self.vep.compute, self.vep.shared, self.vep.final]
+            [
+                self.vep.router,
+                self.vep.compute,
+                *self.vep.extra_returns,
+                self.vep.shared,
+                self.vep.final,
+            ]
         )
 
     def __call__(self, fixture):
@@ -398,6 +417,12 @@ class Timeline:
         else:
             self.bind('dispatch', v.exchange, 'start_headers')
             self.bind('weight_wait', v.transport, 'wait')
+            if v.transport.source_mode == "pack":
+                self.bind("weight_pack", v.transport, "pack_source")
+            if v.transport.source_mode != "resident":
+                self.bind("weight_gather", v.transport, "gather_weights")
+            self.bind_parts("reduce_scatter", v.exchange, "reduce_output")
+            self.bind_parts("return_a2a_unpack", v.exchange, "return_output")
             self.bind('shared', v.shared, 'function')
             self.bind('index', v.workspace, 'prepare_indices')
             if hasattr(v.workspace, 'permute'):
@@ -412,6 +437,20 @@ class Timeline:
         for e in self.events[key]:
             e.record()
         return self.events[key]
+
+    def bind_parts(self, key, exchange, attr):
+        pairs = [self.create(f"{key}_{part}") for part in range(exchange.return_parts)]
+        original = getattr(exchange, attr)
+
+        def measure(*args, **kwargs):
+            index = sum(exchange.return_submitted) - 1
+            begin, end = pairs[index]
+            begin.record()
+            result = original(*args, **kwargs)
+            end.record()
+            return result
+
+        setattr(exchange, attr, measure)
 
     def bind(self, key, obj, attr):
         begin, end = self.create(key)
@@ -604,7 +643,7 @@ def run(stack):
     p.add_argument(
         '--te',
         action='store_true',
-        help='Permute into a VEP4 TE grouped MLP with 40960 packed rows.',
+        help='Permute into a VEP4/8 TE grouped MLP with 40960 packed rows.',
     )
     p.add_argument(
         '--events',
@@ -626,7 +665,20 @@ def run(stack):
         action="store_true",
         help="Use device offsets to limit work to aligned live segments.",
     )
+    p.add_argument(
+        "--vep-expert-alignment", type=int, choices=(64, 128, 256), default=256
+    )
+    p.add_argument(
+        "--vep-source", choices=("pack", "static", "arena", "resident"), default="pack"
+    )
+    p.add_argument("--vep-return-parts", type=int, choices=(1, 2, 4), default=1)
     args = p.parse_args()
+    if (
+        args.vep_expert_alignment != 256
+        or args.vep_return_parts != 1
+        or args.vep_source != "pack"
+    ) and not args.valid_rows:
+        p.error("CE ablations require --te --fuse-scale --direct-mxfp8 --valid-rows")
     if args.direct_mxfp8 and not args.fuse_scale:
         p.error("--direct-mxfp8 requires --fuse-scale")
     if args.valid_rows and not args.direct_mxfp8:
@@ -636,10 +688,13 @@ def run(stack):
     if args.m0 and (not args.force or args.te):
         p.error("--m0 requires --force-balance and excludes --te")
     if (args.force or args.te) and (
-        args.size != 4 or args.boundary_dir or args.scalar or args.untuned_indexed
+        args.size not in (4, 8)
+        or args.boundary_dir
+        or args.scalar
+        or args.untuned_indexed
     ):
         p.error(
-            "The comparison requires aligned VEP4, without isolated-boundary replay"
+            "The comparison requires aligned VEP4 or VEP8, without isolated-boundary replay"
         )
 
     if args.record_boundary and args.boundary_dir is None:
@@ -757,6 +812,9 @@ def run(stack):
         fuse_scale=args.fuse_scale,
         direct_mxfp8=args.direct_mxfp8,
         valid_rows=args.valid_rows,
+        alignment=args.vep_expert_alignment,
+        source_mode=args.vep_source,
+        return_parts=args.vep_return_parts,
     )
     v = block.vep
     if args.events:
@@ -798,11 +856,13 @@ def run(stack):
             assert torch.equal(
                 torch.zeros_like(probs).scatter_add_(1, index, weights), probs
             )
-            if args.size == 4:
+            if args.size in (4, 8):
                 # Independent rank mapping using the logical top-k from the native pass.
                 token, expert = r0.nonzero(as_tuple=True)
-                dest = token.remainder(16) * 4 + (expert // 4).remainder(4)
-                mask = physical.view(4096, 64, 64)
+                dest = token.remainder(64 // args.size) * args.size + (
+                    expert // 4
+                ).remainder(args.size)
+                mask = physical.view(4096, 64, 256 // args.size)
                 assert torch.equal(
                     mask.sum(2),
                     torch.zeros_like(mask.sum(2)).scatter_add_(
@@ -840,6 +900,8 @@ def run(stack):
         before = audit()
         for _ in range(20):
             block(fixture)
+        packs = v.transport.pack_count
+        gathers = v.transport.gather_count
         pushes = v.transport.pushes
         wall = []
         for _ in range(100):
@@ -855,6 +917,12 @@ def run(stack):
             end.synchronize()
             wall.append((time.perf_counter() - t) * 1000)
         assert v.transport.pushes - pushes == 100
+        assert v.transport.gather_count - gathers == (
+            0 if args.vep_source == "resident" else 100
+        )
+        assert v.transport.pack_count - packs == (
+            100 if args.vep_source == "pack" else 0
+        )
         after = audit()
         if args.events:
             rows = timeline.measure(fixture)
@@ -865,6 +933,10 @@ def run(stack):
         assert after == before, (rank, cid, after, before)
         assert all(g.captures == 1 and g.replays >= 100 for g in block.segments)
         diag = v.workspace.diagnostics()
+        diag["ce_source"] = v.transport.source_mode
+        if args.te:
+            assert diag["alignment"] == args.vep_expert_alignment
+            assert diag["return_parts"] == args.vep_return_parts
         if args.te:
             assert (
                 diag["te_grouped"]

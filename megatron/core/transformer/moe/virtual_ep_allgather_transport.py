@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Per-layer rowwise MXFP8 transport for fixed, frozen VEP."""
 
-from datetime import timedelta
 from types import SimpleNamespace
 
 import torch
@@ -11,10 +10,72 @@ from megatron.core.transformer.moe.virtual_ep_indexed_experts import IndexedMxfp
 from megatron.core.transformer.moe.virtual_ep_policy import fixed_virtual_ep_layout
 
 
+class FrozenVepPool:
+    """One stage-owned CE receive window and scratch set for serial frozen layers."""
+
+    def __init__(self):
+        self.layout = None
+        self.buffers = {}
+        self.owner = None
+        self.users = set()
+        self.last_read = None
+
+    def attach(self, key, layout):
+        if self.owner is not None or key in self.users:
+            raise RuntimeError("Cannot attach a layer to an active or duplicate slot")
+        if self.layout is not None and self.layout != layout:
+            raise ValueError("Incompatible frozen VEP pool layout")
+        self.layout = layout
+        self.users.add(key)
+
+    def buffer(self, name, shape, dtype, device, factory=torch.empty):
+        if not self.users or self.owner is not None:
+            raise RuntimeError("Allocate frozen VEP storage only during setup")
+        if name not in self.buffers:
+            self.buffers[name] = factory(shape, dtype=dtype, device=device)
+        tensor = self.buffers[name]
+        if tensor.shape != torch.Size(shape) or tensor.dtype != dtype or tensor.device != device:
+            raise ValueError(f"Incompatible shared VEP buffer: {name}")
+        return tensor
+
+    def acquire(self, key, stream):
+        if key not in self.users or self.owner is not None:
+            raise RuntimeError("The frozen VEP slot is busy or detached")
+        if self.last_read is not None:
+            stream.wait_event(self.last_read)
+        self.owner = key
+
+    def release(self, key, stream):
+        if self.owner is not key or key not in self.users:
+            raise RuntimeError("Only the active layer can release the frozen VEP slot")
+        if self.last_read is None:
+            self.last_read = torch.cuda.Event()
+        self.last_read.record(stream)
+        self.owner = None
+
+    def detach(self, key):
+        if self.owner is not None or key not in self.users:
+            raise RuntimeError("Cannot detach an active or unknown VEP layer")
+        self.users.remove(key)
+        if not self.users:
+            self.buffers.clear()
+            self.layout = self.last_read = None
+
+
 class VirtualEpAllGatherTransport:
     """Own both registered arenas and serialize reuse after the last consumer."""
 
-    def __init__(self, group, size, experts, config):
+    def __init__(self, group, size, experts, config, *, source_mode="pack", pool=None):
+        if source_mode not in ("pack", "static", "arena", "resident"):
+            raise ValueError("Unknown CE weight source mode")
+        if pool is not None and source_mode == "resident":
+            raise ValueError("Resident weights cannot share a CE receive window")
+        self.pool = pool
+        self.key = object()
+        self.source_mode = source_mode
+        self.original_bindings = []
+        self.pack_count = 0
+        self.gather_count = 0
         fc1, fc2 = [
             [linear.get_parameter(f"weight{i}") for i in range(4)]
             for linear in (experts.linear_fc1, experts.linear_fc2)
@@ -68,23 +129,24 @@ class VirtualEpAllGatherTransport:
         if symm_mem.get_backend(self.device) != 'NCCL':
             symm_mem.set_backend('NCCL')
         self.source_arena = symm_mem.empty(self.home_bytes, dtype=torch.uint8, device=self.device)
-        self.weight_arena = symm_mem.empty(
-            self.groups * self.home_bytes, dtype=torch.uint8, device=self.device
+        shape = (self.groups * self.home_bytes,)
+        if pool is None:
+            self.weight_arena = symm_mem.empty(shape, dtype=torch.uint8, device=self.device)
+        else:
+            pool.attach(self.key, (group, size, self.device, self.stream, self.member_numels))
+            self.weight_arena = pool.buffer(
+                "weights", shape, torch.uint8, self.device, symm_mem.empty
+            )
+        # Bootstrap disjoint CE teams once on the existing EP group. A locally
+        # synchronized temporary group can reuse a stale store key on reopen.
+        ids = [None] * dist.get_world_size(group)
+        dist.all_gather_object(
+            ids, self.native.unique_id() if self.group_rank == 0 else None, group=group
         )
-        ep_members = dist.get_process_group_ranks(group)
-        position = self.rank % self.virtual_ep_size
-        members = [ep_members[g * self.virtual_ep_size + position] for g in range(self.groups)]
-        # Teams are disjoint; local synchronization avoids involving unrelated EP teams.
-        self.team = dist.new_group(
-            ranks=members,
-            backend='nccl',
-            timeout=timedelta(minutes=15),
-            use_local_synchronization=True,
-        )
-        message = [self.native.unique_id() if self.group_rank == 0 else None]
-        dist.broadcast_object_list(message, src=members[0], group=self.team, device=self.device)
+        if any((value is not None) != (i < size) for i, value in enumerate(ids)):
+            raise RuntimeError("Unexpected CE team bootstrap participants")
         self.comm = self.native.Communicator(
-            message[0],
+            ids[self.rank % size],
             self.groups,
             self.group_rank,
             True,
@@ -95,6 +157,20 @@ class VirtualEpAllGatherTransport:
 
         self.weight_arena.zero_()
         self.layout = fixed_virtual_ep_layout(256, 64, size)[self.rank]
+        if source_mode != "pack":
+            # Initialize once before the first producer event. In arena mode the
+            # registered source also becomes the frozen model's live row storage.
+            for index, (offset, tensor, count) in enumerate(self.spans):
+                dst = self.source_arena.narrow(0, offset, count).view_as(tensor)
+                dst.copy_(tensor)
+                if source_mode == "arena":
+                    param = (fc1 + fc2)[index // 2]
+                    field = ("_rowwise_data", "_rowwise_scale_inv")[index % 2]
+                    original = getattr(param, field)
+                    self.original_bindings.append((param, field, original))
+                    setattr(param, field, dst)
+            if source_mode == "arena":
+                self.home = IndexedMxfp8Weights(fc1, fc2, **self.options)
         self.spans = [
             (
                 self.source_arena.data_ptr() + offset,
@@ -156,18 +232,30 @@ class VirtualEpAllGatherTransport:
         ):
             raise RuntimeError("VEP requires a single frozen producer and consumer stream")
         self.weights.validate()
+        if self.pool is not None:
+            self.pool.acquire(self.key, self.weight_stream)
         self.weight_stream.wait_event(ready)
         with torch.cuda.stream(self.weight_stream):
-            self.native.pack(self.spans, self.weight_stream.cuda_stream)
-            self.comm.enqueue(
-                self.source_arena.data_ptr(),
-                self.weight_arena.data_ptr(),
-                self.home_bytes,
-                self.weight_stream.cuda_stream,
-            )
+            if self.source_mode == "pack":
+                self.pack_source()
+                self.pack_count += 1
+            if self.source_mode != "resident" or self.gather_count == 0:
+                self.gather_weights()
+                self.gather_count += 1
             self.done.record()
         self.pending = True
         self.pushes += 1
+
+    def pack_source(self):
+        self.native.pack(self.spans, self.weight_stream.cuda_stream)
+
+    def gather_weights(self):
+        self.comm.enqueue(
+            self.source_arena.data_ptr(),
+            self.weight_arena.data_ptr(),
+            self.home_bytes,
+            self.weight_stream.cuda_stream,
+        )
 
     def wait(self):
         if not self.pending or torch.cuda.current_stream(self.device) != self.stream:
@@ -175,9 +263,21 @@ class VirtualEpAllGatherTransport:
         self.stream.wait_event(self.done)
         self.pending = False
 
+    def release(self):
+        if self.pool is not None:
+            if self.pending or torch.cuda.current_stream(self.device) != self.stream:
+                raise RuntimeError("Release only after the owner stream consumes the weights")
+            self.pool.release(self.key, self.stream)
+
     def close(self):
         if not self.closed:
+            if self.pool is not None and self.pool.owner is not None:
+                raise RuntimeError("Finish the active VEP layer before closing")
             torch.cuda.synchronize(self.device)
+            for param, field, original in self.original_bindings:
+                setattr(param, field, original)
+            self.original_bindings.clear()
             self.comm.close()
-            dist.destroy_process_group(self.team)
+            if self.pool is not None:
+                self.pool.detach(self.key)
             self.closed = True

@@ -33,6 +33,10 @@ class FrozenVirtualEP:
         header_backend='seed',
         source_tokens=4096,
         tune_indexed=True,
+        source_mode="pack",
+        return_parts=1,
+        pool=None,
+        row_capacity=None,
     ):
         c = moe.config
         if (
@@ -70,13 +74,17 @@ class FrozenVirtualEP:
         self.launch = launch
         self.state = 'idle'
         self.ready = torch.cuda.Event()
-        self.transport = VirtualEpAllGatherTransport(ep_group, size, moe.experts, c)
+        self.extra_returns = []
+        self.transport = VirtualEpAllGatherTransport(
+            ep_group, size, moe.experts, c, source_mode=source_mode, pool=pool
+        )
         self.exchange = VirtualEpGroupExchange(
             ep_group,
             size,
             source_tokens=source_tokens,
             hidden_size=c.hidden_size,
             header_backend=header_backend,
+            return_parts=return_parts,
         )
         layout = torch.tensor(fixed_virtual_ep_layout(256, 64, size), device=self.exchange.device)
         self.layout = layout
@@ -98,6 +106,8 @@ class FrozenVirtualEP:
             local,
             activation_dtype='mxfp8',
             block_m=128,
+            pool=pool,
+            row_capacity=row_capacity,
             cta_waves=2,
             input_load='tma_gather',
             fc1_block_n=128,
@@ -197,6 +207,9 @@ class FrozenVirtualEP:
             self.workspace.validate_compiled()
             torch.cuda.synchronize()
         self.exchange.submit_output(0, self.compute())
+        for part, reduce_output in enumerate(self.extra_returns, 1):
+            self.exchange.submit_output(part, reduce_output())
+        self.transport.release()
         output = self.exchange.join()
         if self.final:
             output = self.final(output, shared)
@@ -205,6 +218,8 @@ class FrozenVirtualEP:
         return output, None
 
     def close(self):
+        if self.transport.pool is not None and self.transport.pool.owner is not None:
+            raise RuntimeError("Finish the active pooled forward before closing")
         if self.state != 'idle' or self.moe.forward is not self:
             raise RuntimeError('Cannot release an active or detached VEP owner')
         torch.cuda.synchronize()

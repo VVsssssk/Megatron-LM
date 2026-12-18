@@ -107,6 +107,8 @@ class IndexedMxfp8Workspace:
         carry_pipeline=False,
         aligned_weights=False,
         tune_indexed=False,
+        pool=None,
+        row_capacity=None,
     ):
         if torch.is_grad_enabled() or block_m != 128:
             raise ValueError(
@@ -163,7 +165,12 @@ class IndexedMxfp8Workspace:
             weights.local_experts,
             geometry.topk,
         )
+        self.pool = pool
         self.capacity = geometry.expert_row_capacity(block_m)
+        if row_capacity is not None:
+            if not 0 < row_capacity <= self.capacity or row_capacity % block_m or carry_pipeline:
+                raise ValueError("Invalid bounded frozen expert capacity")
+            self.capacity = row_capacity
         device = weights.device
         self.input = (
             activation
@@ -182,9 +189,9 @@ class IndexedMxfp8Workspace:
         self.rows = torch.empty(self.capacity, device=device, dtype=torch.int32)
         self.probs = torch.empty(self.capacity, device=device, dtype=torch.float32)
         self.inverse = torch.empty((n, k), device=device, dtype=torch.int32)
-        self.mid = torch.empty((self.capacity, i), device=device, dtype=torch.uint8)
-        self.mid_scales = torch.empty((self.capacity, i // 32), device=device, dtype=torch.uint8)
-        self.expert_output = torch.empty((self.capacity, h), device=device, dtype=torch.bfloat16)
+        self.mid = self.scratch("mid", (self.capacity, i), torch.uint8)
+        self.mid_scales = self.scratch("mid_scales", (self.capacity, i // 32), torch.uint8)
+        self.expert_output = self.scratch("expert_output", (self.capacity, h), torch.bfloat16)
         self.partial = torch.empty((n, h), device=device, dtype=torch.bfloat16)
         if self.carry_pipeline:
             self.split_counts = torch.zeros((2, l), device=device, dtype=torch.int32)
@@ -193,6 +200,11 @@ class IndexedMxfp8Workspace:
             self.phase_starts = torch.empty((2, l), device=device, dtype=torch.int32)
 
         self.weight_descriptors = None
+
+    def scratch(self, name, shape, dtype, factory=torch.empty):
+        if self.pool is None:
+            return factory(shape, dtype=dtype, device=self.input.device)
+        return self.pool.buffer(name, shape, dtype, self.input.device, factory)
 
     def bind_weight_descriptors(self, transport):
         """Bind before graph capture. FC2 reads complete, physically padded FC1 tiles."""

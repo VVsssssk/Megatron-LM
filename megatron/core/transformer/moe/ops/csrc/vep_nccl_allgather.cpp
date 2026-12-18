@@ -48,11 +48,12 @@ struct Communicator {
   ncclComm_t comm=nullptr;
   ncclWindow_t source_window=nullptr,output_window=nullptr;
   uint64_t source,output,source_bytes,output_bytes;
-  int size,rank;bool zero,closed=false;
-  Communicator(const py::bytes& bytes,int n,int r,bool z,uint64_t src,uint64_t dst,uint64_t count)
-      :source(src),output(dst),source_bytes(count),output_bytes(count*uint64_t(n)),size(n),rank(r),zero(z) {
+  int size,rank;bool zero,closed=false,exchange;
+  Communicator(const py::bytes& bytes,int n,int r,bool z,uint64_t src,uint64_t dst,uint64_t count,uint64_t recv_bytes=0)
+      :source(src),output(dst),source_bytes(count),output_bytes(recv_bytes ? recv_bytes : count*uint64_t(n)),
+       size(n),rank(r),zero(z),exchange(recv_bytes!=0) {
     std::string raw=bytes;
-    if (n<2 || r<0 || r>=n || !src || !dst || !count || output_bytes/count!=uint64_t(n) || raw.size()!=sizeof(ncclUniqueId))
+    if (n<2 || r<0 || r>=n || !src || !dst || !count || (!exchange && output_bytes/count!=uint64_t(n)) || raw.size()!=sizeof(ncclUniqueId))
       throw std::invalid_argument("Invalid VEP NCCL topology, window or unique ID");
     if (runtime_version()<22800) throw std::runtime_error("Virtual EP AllGather requires NCCL runtime >=2.28");
     ncclUniqueId id;std::copy(raw.begin(),raw.end(),reinterpret_cast<char*>(&id));
@@ -63,10 +64,21 @@ struct Communicator {
     checked(symbol<decltype(&ncclCommWindowRegister)>("ncclCommWindowRegister")(comm,reinterpret_cast<void*>(output),output_bytes,&output_window,NCCL_WIN_COLL_SYMMETRIC));
   }
   void enqueue(uint64_t src,uint64_t dst,uint64_t count,uint64_t stream) {
-    if (closed || src!=source || dst!=output || count!=source_bytes || !stream)
+    if (closed || exchange || src!=source || dst!=output || count!=source_bytes || !stream)
       throw std::invalid_argument("Stale or foreign virtual EP AllGather buffers");
     checked(symbol<decltype(&ncclAllGather)>("ncclAllGather")(
       reinterpret_cast<void*>(src),reinterpret_cast<void*>(dst),count,ncclUint8,comm,reinterpret_cast<cudaStream_t>(stream)));
+  }
+  // The two projections use disjoint source offsets and one serialized receive window.
+  void exchange_grad(uint64_t src,uint64_t dst,uint64_t bytes,uint64_t stream) {
+    if (closed || !exchange || dst!=output || bytes%size || !stream)
+      throw std::invalid_argument("Invalid virtual EP gradient AllToAll");
+    range(src,bytes,source,source_bytes);
+    range(dst,bytes,output,output_bytes);
+    using AllToAll = ncclResult_t(*)(const void*,void*,size_t,ncclDataType_t,ncclComm_t,cudaStream_t);
+    checked(symbol<AllToAll>("ncclAlltoAll")(
+        reinterpret_cast<const void*>(src),reinterpret_cast<void*>(dst),bytes/size,
+        ncclUint8,comm,reinterpret_cast<cudaStream_t>(stream)));
   }
   void close() {
     if (closed) return;
@@ -91,6 +103,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
   m.def("pack",&pack,py::call_guard<py::gil_scoped_release>());
   py::class_<Communicator>(m,"Communicator")
     .def(py::init<const py::bytes&,int,int,bool,uint64_t,uint64_t,uint64_t>())
+    .def(py::init<const py::bytes&,int,int,bool,uint64_t,uint64_t,uint64_t,uint64_t>())
+    .def("exchange_grad",&Communicator::exchange_grad,py::call_guard<py::gil_scoped_release>())
     .def("enqueue",&Communicator::enqueue,py::call_guard<py::gil_scoped_release>())
     .def("close",&Communicator::close,py::call_guard<py::gil_scoped_release>())
     .def_readonly("zero_cta_requested",&Communicator::zero);
